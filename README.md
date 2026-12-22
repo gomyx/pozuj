@@ -1,94 +1,63 @@
 # pozuj
 
-pozuj is a TypeScript utility that inspects measured quantities for round fix issues and returns a precise exit code.
+Dockerfile size auditor CLI: pozuj takes a built image and works out which instruction is responsible for each megabyte.
 
-pozuj - round fix for measured quantities, in TypeScript
+## Why the usual listing is not enough
 
+`docker history` prints a size per layer, but it cannot say that 400 MB of one layer is a package cache, or that a later `rm` hid a file without reclaiming anything. Both cases make an image heavy while the Dockerfile looks tidy.
 
-## Links
-
-- [Releases](https://github.com/gomyx/pozuj/releases) and [wiki](https://github.com/gomyx/pozuj/wiki)
-
-## Motivation
-
-The short version: dimensionless ratios still need a stated base to compare. Also, floating-point rounding makes repeated unit conversion drift.
-
-## Running it
+## Usage
 
 ```sh
-npx pozuj sample.units
+docker save web:dev | pozuj -
 ```
 
-From code:
-
-```ts
-import { run } from "./index";
-
-process.exitCode = run(["--write", "sample.units"]);
+```
+layer  size     instruction                       waste
+3      612 MB   RUN apt-get install build-essen…  apt lists 41 MB
+5      388 MB   COPY . /app                       .git 290 MB
+7      0 B      RUN rm -rf /app/.git              hides 290 MB, frees nothing
+9      121 MB   RUN pip install -r reqs.txt       wheel cache 77 MB
 ```
 
-Exit codes: 0 clean, 1 findings, 2 unreadable input.
+Row seven is the classic mistake. Deleting in a new layer writes a marker on top; the bytes underneath still ship to every host that pulls the image.
 
-## What it catches
+## What counts as waste
 
-- KB means 1000 bytes and KiB means 1024, and tools mix them freely.
-- Fahrenheit-Celsius conversion has an offset, so ratios do not survive it.
-- US customary and imperial gallons differ by about 20 percent.
-- The abbreviation m can mean metre or minute depending on context.
+- Package manager caches for apt, apk, dnf, pip, npm and cargo.
+- Version control folders.
+- Files written in one layer and overwritten or removed in a later one.
+- Identical content stored twice under different paths.
+- Debug symbols in shared objects, reported separately because removing them is a judgement call.
 
-## Getting it
+## Install
 
-```sh
-npm install github:gomyx/pozuj
-```
+pozuj is one Python file using `tarfile` and `hashlib`, so Python 3.10 is all it asks for. It does not talk to the Docker daemon; you give it an archive, which also means archives produced by podman or buildah work the same way.
 
-Single file, standard library only. Works on Node 20 or newer.
+## Options
 
-## Flags
-
-| Option | Effect |
+| Option | Meaning |
 |---|---|
-| `-` | read from stdin |
-| `--write` | save a repaired copy as <input>.fixed |
-| `--fail-fast` | stop at the first finding |
-| `--limit N` | inspect at most N quantitys |
+| `--min 5M` | ignore findings smaller than this |
+| `--tree 7` | show the directory breakdown of one layer |
+| `--budget 500M` | exit 1 when the final image is larger |
+| `--diff old.tar` | compare two builds layer by layer |
+| `--keep-symbols` | leave debug information out of the report |
 
-## Known gaps
+## Fixing what it finds
 
-Malformed quantitys are flagged, not repaired.
+Join cleanup to the command that made the mess, on one `RUN` line. Better still, compile in one stage and copy only the results into a slim second stage. A `.dockerignore` listing `.git`, virtual environments and local build output usually removes the largest single item with four lines of text.
 
-## Helping out
+## In a pipeline
 
-Patches with a fixture are easy to merge.
+A budget check after the build stops slow growth, the kind nobody notices until a deploy takes six minutes. Set the number slightly above today's size and lower it when you make progress.
 
-## Notes on measured quantities
+## Limits
 
-Dimensionless ratios still need a stated base to compare. Floating-point rounding makes repeated unit conversion drift. KB means 1000 bytes and KiB means 1024, and tools mix them freely. Fahrenheit-Celsius conversion has an offset, so ratios do not survive it. US customary and imperial gallons differ by about 20 percent. The abbreviation m can mean metre or minute depending on context.
+Compressed transfer size depends on the registry and is not shown; the figures are bytes on disk after unpacking. Squashed images have one layer, so attribution to instructions is lost and pozuj says so instead of inventing it. Multi platform manifests must be saved one architecture at a time.
 
-## Sample output
+## Reading the tree view
 
-```
-pozuj [repair] quantity #1: dimensionless ratios still need a stated base to compare
-pozuj [pass] quantity #2: floating-point rounding makes repeated unit conversion drift
-pozuj [pass] quantity #3: kB means 1000 bytes and KiB means 1024, and tools mix them f
-pozuj [note] quantity #4: Fahrenheit-Celsius conversion has an offset, so ratios do no
-pozuj [repair] quantity #5: US customary and imperial gallons differ by about 20 percent
-pozuj [note] quantity #6: the abbreviation m can mean metre or minute depending on con
-pozuj [pass] quantity #7: dimensionless ratios still need a stated base to compare
-```
+`--tree` lists directories by size with a column showing how much of each was added by that layer and how much was inherited. A folder that appears in several layers with similar figures is being rewritten each time, often by a recursive `chown`, which copies every file it touches. Setting ownership during the `COPY` instruction with `--chown` avoids the duplicate entirely.
 
-## Tests
-
-Each rule has a fixture under tests/ and an expected report; the runner diffs them exactly. A fixed bug gets a new fixture.
-
-## Choices made
-
-Findings go to stdout, diagnostics to stderr. Ambiguity is reported, never guessed. Output is ordered and reproducible.
-
-## History
-
-- v0.1.0: initial tagged release.
-
-## Scope
-
-pozuj only handles round fix for measured quantities. Anything outside that, such as converting formats or fixing unrelated problems, is left to other tools so the output stays small and predictable.
+Base image layers are listed too but marked as inherited. You rarely control them, so they are left out of the waste total.
